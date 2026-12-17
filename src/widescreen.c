@@ -7,11 +7,15 @@
  * (generated into patches.h). Nothing on disk is modified. If anything does not
  * match, the game runs unmodified. All winmm calls are forwarded to the real winmm.
  *
+ * After that, display.c adds window size presets, scaled presentation, full-width menus
+ * and a Window Size row in the Options dialog.
+ *
  * Set PVZ_WIDESCREEN=0 in the environment to skip the patches for one launch.
  */
 #include <windows.h>
 #include "exports.h"
 #include "patches.h"
+#include "display.h"
 
 #define GAME_BASE 0x400000u
 
@@ -21,13 +25,13 @@ static HMODULE self_module;
 static char log_text[512];
 static int log_len;
 
-static void log_add(const char *s)
+void log_add(const char *s)
 {
     while (*s && log_len < (int)sizeof(log_text) - 1)
         log_text[log_len++] = *s++;
 }
 
-static void log_uint(unsigned v)
+void log_uint(unsigned v)
 {
     char buf[11];
     int i = sizeof buf - 1;
@@ -37,7 +41,7 @@ static void log_uint(unsigned v)
 }
 
 /* Write the log next to this DLL (pvz_widescreen.log), replacing the previous one. */
-static void log_flush(void)
+void log_flush(void)
 {
     char path[MAX_PATH + 32];
     DWORD n = GetModuleFileNameA(self_module, path, MAX_PATH), written;
@@ -231,6 +235,14 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         log_uint(WS_PATCH_COUNT);
         log_add(" patches, width ");
         log_uint(WS_WIDTH);
+        const char *display_skipped = display_init(instance);
+        if (display_skipped) {
+            log_add("; display not applied: ");
+            log_add(display_skipped);
+        } else {
+            log_add("; ");
+            display_log_settings();
+        }
     }
     log_add("\r\n");
     log_flush();

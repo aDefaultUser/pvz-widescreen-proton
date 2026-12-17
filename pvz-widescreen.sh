@@ -54,6 +54,7 @@ resolve_paths() {
     GAME_DATA="$PREFIX/drive_c/ProgramData/PopCap Games/PlantsVsZombies"
     DLL="$GAME_DATA/winmm.dll"
     LOG="$GAME_DATA/pvz_widescreen.log"
+    INI="$GAME_DATA/pvz_widescreen.ini"
     USER_REG="$PREFIX/user.reg"
     STEAM_USERDATA="${STEAM_USERDATA:-${STEAM_ROOT:+$STEAM_ROOT/userdata}}"
     BACKUPS="${PVZ_BACKUPS:-${XDG_STATE_HOME:-$HOME/.local/state}/pvz-widescreen-proton/backups}"
@@ -94,6 +95,9 @@ backup() {
     for cloud in ${STEAM_USERDATA:+"$STEAM_USERDATA"/*/"$APPID"}; do
         [ -d "$cloud" ] && tar -C "$(dirname "$cloud")" -cf "$dest/steam-cloud-$(basename "$(dirname "$cloud")").tar" "$APPID"
     done
+    # The mod as installed before this run, so an update can be rolled back.
+    [ -f "$DLL" ] && cp -a "$DLL" "$dest/winmm.dll"
+    [ -f "$INI" ] && cp -a "$INI" "$dest/pvz_widescreen.ini"
     (cd "$dest" && sha256sum -- * > SHA256SUMS)
     echo "backup: $dest"
 }
@@ -123,7 +127,7 @@ uninstall() {
         is_our_dll "$DLL" || die "$DLL is not this mod's DLL; leaving it alone"
         rm -f "$DLL"
     fi
-    rm -f "$LOG"
+    rm -f "$LOG" "$INI"
     python3 -I "$ROOT/tools/user_reg.py" "$USER_REG" unset
     echo "uninstalled. The game is back to stock 800x600."
 }
@@ -141,6 +145,11 @@ status() {
         echo "dll:      foreign winmm.dll present, not this mod ($DLL)"
     fi
     echo "override: $(python3 -I "$ROOT/tools/user_reg.py" "$USER_REG" show)"
+    if [ -f "$INI" ]; then
+        echo "settings: $(tr -d '\r' < "$INI" | grep -v '^\[' | paste -sd ' ')"
+    else
+        echo "settings: defaults (no pvz_widescreen.ini yet)"
+    fi
     if [ -f "$LOG" ]; then echo "last run: $(tr -d '\r' < "$LOG")"; else echo "last run: no log"; fi
 }
 

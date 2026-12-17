@@ -14,10 +14,11 @@ mkdir -p "$OUT"
 python3 -I "$ROOT/tools/gen_patches.py" "$GAME_EXE" "$UPSTREAM" "$OUT/patches.h"
 python3 -I "$ROOT/tools/gen_exports.py" "$ROOT/src/winmm_exports.txt" "$OUT"
 
-# No CRT: the DLL only imports kernel32, and must not pull in winmm itself.
+# No CRT: the DLL only imports kernel32 and user32, and must not pull in winmm itself.
 i686-w64-mingw32-gcc -shared -O2 -Wall -Wextra -std=c11 -ffreestanding -fno-builtin \
     -fno-tree-loop-distribute-patterns -nostdlib -I"$OUT" -Wl,-e,_DllMain@12 \
     -Wl,--enable-stdcall-fixup -s -o "$OUT/winmm.dll.tmp" \
-    "$ROOT/src/widescreen.c" "$OUT/exports.S" "$OUT/exports.def" -lkernel32
+    "$ROOT/src/widescreen.c" "$ROOT/src/display.c" "$OUT/exports.S" "$OUT/exports.def" \
+    -lkernel32 -luser32
 mv "$OUT/winmm.dll.tmp" "$OUT/winmm.dll"
 echo "built $OUT/winmm.dll"
