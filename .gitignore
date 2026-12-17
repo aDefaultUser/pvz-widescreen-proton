@@ -1,0 +1,6 @@
+# Build output, generated patch table and the separately downloaded upstream script
+/build/
+/upstream/
+/backups/
+__pycache__/
+*.log
