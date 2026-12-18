@@ -12,9 +12,12 @@ and Steam Cloud data stay as they are.
   window resizes at once and the choice is kept in `pvz_widescreen.ini`.
 - **Full Screen** (the existing Options checkbox) becomes a borderless window covering the
   primary monitor at its current resolution, for example 3840x2160 on a 4K screen. There is
-  no display mode change, and Alt+Tab does not minimise the game.
+  no display mode change. The window is not always on top, so Alt+Tab switches to other
+  windows normally, and losing focus does not minimise the game.
 - **Full-width menus**: the 800x600 menus and the screens between levels are stretched to the
   full width instead of sitting between black bars. `Menus=centered` brings the bars back.
+- On a monitor that is not 16:9 (for example 16:10), menus and lawn share one centred 16:9
+  picture with black bars above and below, or at the sides.
 
 Larger sizes are a scaled-up picture, not native high resolution. See
 [Scaling](#scaling-not-native-4k).
@@ -82,6 +85,7 @@ Menus=full
 ```
 
 - `WindowSize` is one of the six presets. Options > Window Size changes it while the game runs.
+  A value that is not a valid `WIDTHxHEIGHT` is replaced with the default `1066x600`.
 - `Menus=full` stretches menus to the full width; `Menus=centered` keeps the original 800x600
   layout between black bars. Edit the file with the game closed.
 - Keep comments on their own lines; Windows INI files have no end-of-line comments.
@@ -158,17 +162,22 @@ and deletes it again when the game exits. The DRM wrapper is never modified or b
    is still zero padding. Only if everything matches does it apply all patches, in one
    protection change, so a failure leaves the game unpatched rather than half patched.
    Otherwise the game runs stock. Every winmm call is forwarded to Wine's own winmm.
-4. **Display stage.** `src/display.c` (original to this repository) then checks 13 more code
+4. **Display stage.** `src/display.c` (original to this repository) then checks 15 more code
    sites and 3 entries of the Options dialog's vtable against their expected bytes, and only
-   if all match applies them together:
+   if all match applies them together, after making both the code and the vtable writable:
    - `MakeWindow` takes the windowed client size from the preset. For Full Screen it makes a
-     popup the size of the primary monitor and keeps DirectDraw in windowed mode.
+     popup the size of the primary monitor, without `WS_EX_TOPMOST`, and keeps DirectDraw in
+     windowed mode.
    - A wrapper around `DDInterface::Redraw` sets the presentation rectangle every frame from
      the real client size, and sets `WidgetManager`'s mouse source rectangle to match. In
      menus it also narrows the `Blt` source to the middle 800 columns (full-width menus).
+     When the window is not 16:9, it clears the bars around the picture to black for a few
+     frames after every change of layout, size, position or focus.
    - The cursor-inside-window test uses the real client size.
    - The Options dialog gets the Window Size row: its Draw, Resize and MouseDown are wrapped,
-     the two checkbox rows move up a few pixels and the buttons below move down.
+     the two checkbox rows move up a few pixels and the buttons below move down. The Full
+     Screen checkbox's lower 14 px overlap the row, so they are taken out of its mouse area
+     (it is drawn as before) and clicks anywhere on the row's text reach the row.
 
    If any of it does not match, the widescreen layout still applies and the log says
    `display not applied: ...`.

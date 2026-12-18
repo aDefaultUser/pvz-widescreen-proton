@@ -146,7 +146,9 @@ status() {
     fi
     echo "override: $(python3 -I "$ROOT/tools/user_reg.py" "$USER_REG" show)"
     if [ -f "$INI" ]; then
-        echo "settings: $(tr -d '\r' < "$INI" | grep -v '^\[' | paste -sd ' ')"
+        local settings
+        settings="$(tr -d '\r' < "$INI" | grep -Ev '^[[:space:]]*($|[[;])' | paste -sd ' ' || true)"
+        echo "settings: ${settings:-defaults (pvz_widescreen.ini has no values)}"
     else
         echo "settings: defaults (no pvz_widescreen.ini yet)"
     fi

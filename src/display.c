@@ -13,17 +13,20 @@
  *    set to the same value and input stays exact at every size.
  *  - Full Screen: a borderless window covering the primary monitor at its current mode,
  *    drawn through the same windowed DirectDraw path. There is no display mode change,
- *    the output is the monitor's native size (3840x2160 on a 4K screen) and losing focus
- *    does not minimise the game.
+ *    the output is the monitor's native size (3840x2160 on a 4K screen), and the window is
+ *    not topmost, so Alt+Tab works and losing focus does not minimise the game.
  *  - Menus: the 800x600 menu layout normally sits between 133 px black bars. By default
- *    the Blt source rectangle skips the bars, so the menu fills the window (stretched
+ *    the Blt source rectangle skips the bars, so the menu fills the 16:9 picture (stretched
  *    horizontally) and the mouse rectangle is widened to match. Menus=centered in the INI
  *    keeps the bars.
+ *  - Other aspect ratios: menus and lawn share one 16:9 picture rectangle, centred in the
+ *    window, and the bars around it are cleared to black whenever the layout changes.
  *
  * Every code site is compared with its expected bytes before anything is written, and the
  * whole stage is applied in one go or not at all.
  */
 #include <windows.h>
+#include <ddraw.h>
 #include "display.h"
 
 #define THISCALL __attribute__((thiscall))
@@ -35,6 +38,8 @@
 #define APP_PHYS_WINDOWED  0x368
 #define APP_DD_INTERFACE   0x3a0
 /* DDInterface */
+#define DD_CRIT_SECT       0x3c   /* CRITICAL_SECTION held by Redraw */
+#define DD_PRIMARY         0x60   /* IDirectDrawSurface*: the screen; windowed Blts use screen coordinates */
 #define DD_BUFFER_W        0x7c
 #define DD_BUFFER_H        0x80
 #define DD_DISPLAY_W       0xa0
@@ -48,6 +53,8 @@
 #define WM_MOUSE_SRC       0xf4
 /* Widget */
 #define WIDGET_Y           0x44
+#define WIDGET_H           0x4c
+#define WIDGET_INSET_BOTTOM 0x90  /* mMouseInsets.mBottom: shrinks the hit area, not the drawing */
 /* NewOptionsDialog */
 #define OPTIONS_VTABLE     0x6f2388u
 #define VT_DRAW            26
@@ -62,6 +69,13 @@
 #define FONT_VT_STRING_WIDTH 7
 #define FONT_VT_DRAW_STRING  10
 #define GRAPHICS_CLIP_RECT 0x20
+/* Window Size row, relative to the Full Screen checkbox top; label ends at x 190, value starts at 204 */
+#define ROW_OFFSET         31
+#define ROW_HEIGHT         28
+#define ROW_BASELINE       23
+#define ROW_LABEL_RIGHT    190
+#define ROW_VALUE_LEFT     204
+#define ROW_LABEL          "Window Size"
 
 #define BUFFER_W 1066
 #define BUFFER_H 600
@@ -132,18 +146,25 @@ static unsigned char *game_app(void) { return *(unsigned char **)G_APP; }
 
 /* ------------------------------------------------------------------ settings */
 
+/* 1 to 5 decimal digits; longer numbers are rejected instead of overflowing. */
+static int parse_number(const char **s, int *out)
+{
+    int v = 0, digits = 0;
+    for (; **s >= '0' && **s <= '9'; (*s)++) {
+        if (++digits > 5) return 0;
+        v = v * 10 + (**s - '0');
+    }
+    *out = v;
+    return digits > 0;
+}
+
 static int parse_size(const char *s, int *w, int *h)
 {
-    int a = 0, b = 0;
     while (*s == ' ') s++;
-    if (*s < '0' || *s > '9') return 0;
-    while (*s >= '0' && *s <= '9') a = a * 10 + (*s++ - '0');
+    if (!parse_number(&s, w)) return 0;
     if (*s != 'x' && *s != 'X') return 0;
     s++;
-    if (*s < '0' || *s > '9') return 0;
-    while (*s >= '0' && *s <= '9') b = b * 10 + (*s++ - '0');
-    *w = a; *h = b;
-    return 1;
+    return parse_number(&s, h);
 }
 
 static void save_settings(void)
@@ -262,47 +283,101 @@ static void resize_window_now(void)
 /* -------------------------------------------------------- scaled presentation */
 
 /*
- * Where src_w x 600 columns of the back buffer land in a win_w x win_h window. Cropped
- * menus always fill the window. Otherwise the aspect is kept, but a window within 1% of
- * it is filled exactly instead of leaving a one-pixel letterbox (1066x600 is not quite
- * 16:9, the presets are).
+ * Where the picture lands in a win_w x win_h window: the largest rectangle of the back
+ * buffer's aspect, centred. Menus and lawn share it, so switching screens never changes
+ * the bars. A window within 1% of that aspect is filled exactly instead of leaving a
+ * one-pixel bar (1066x600 is not quite 16:9, the presets are).
  */
-static struct rect presentation_rect(int win_w, int win_h, int src_w, int crop)
+static struct rect presentation_rect(int win_w, int win_h)
 {
     struct rect r = {0, 0, win_w, win_h};
-    long long a = (long long)src_w * win_h, b = (long long)BUFFER_H * win_w;
+    long long a = (long long)BUFFER_W * win_h, b = (long long)BUFFER_H * win_w;
     long long diff = a > b ? a - b : b - a;
-    if (!crop && diff * 100 > b) {
-        if (a > b) r.h = MulDiv(win_w, BUFFER_H, src_w); else r.w = MulDiv(win_h, src_w, BUFFER_H);
+    if (diff * 100 > b) {
+        if (a > b) r.h = MulDiv(win_w, BUFFER_H, BUFFER_W); else r.w = MulDiv(win_h, BUFFER_W, BUFFER_H);
         r.x = (win_w - r.w) / 2;
         r.y = (win_h - r.h) / 2;
     }
     return r;
 }
 
-static void update_presentation(unsigned char *dd)
+/* What the bars around the picture were last cleared for. */
+static struct { HWND hwnd; POINT origin; int win_w, win_h, foreground; struct rect r; } shown;
+static int clear_frames;   /* frames left in which the bars are cleared again */
+
+/*
+ * Returns 1 when the bars around the picture need clearing this frame. Redraw only ever
+ * writes the picture rectangle, so after the layout, window or focus changes the bars would
+ * keep stale pixels. They are cleared for a few frames after each change, which also covers
+ * a window that is shown or uncovered a little after the change.
+ */
+static int bars_need_clearing(HWND hwnd, int win_w, int win_h, const struct rect *r)
+{
+    POINT origin = {0, 0};
+    ClientToScreen(hwnd, &origin);
+    int foreground = GetForegroundWindow() == hwnd;
+    if (hwnd != shown.hwnd || origin.x != shown.origin.x || origin.y != shown.origin.y ||
+        win_w != shown.win_w || win_h != shown.win_h || foreground != shown.foreground ||
+        r->x != shown.r.x || r->y != shown.r.y || r->w != shown.r.w || r->h != shown.r.h) {
+        shown.hwnd = hwnd; shown.origin = origin; shown.win_w = win_w; shown.win_h = win_h;
+        shown.foreground = foreground; shown.r = *r;
+        clear_frames = 30;
+    }
+    if (r->x == 0 && r->y == 0 && r->w == win_w && r->h == win_h) clear_frames = 0;
+    return clear_frames > 0;
+}
+
+/* Fill the bars around the picture black on the primary surface (screen coordinates; the
+ * window's clipper keeps the fill inside the window). */
+static int clear_bars(unsigned char *dd)
+{
+    IDirectDrawSurface *primary = *(IDirectDrawSurface **)(dd + DD_PRIMARY);
+    if (!primary) return 0;
+    const struct rect *r = &shown.r;
+    RECT bars[4] = {
+        {0, 0, shown.win_w, r->y},                                /* top */
+        {0, r->y + r->h, shown.win_w, shown.win_h},               /* bottom */
+        {0, r->y, r->x, r->y + r->h},                             /* left */
+        {r->x + r->w, r->y, shown.win_w, r->y + r->h},            /* right */
+    };
+    DDBLTFX fx;
+    memset(&fx, 0, sizeof fx);
+    fx.dwSize = sizeof fx;   /* fill colour 0: black */
+    int ok = 1;
+    for (int i = 0; i < 4; i++) {
+        if (bars[i].right <= bars[i].left || bars[i].bottom <= bars[i].top) continue;
+        OffsetRect(&bars[i], shown.origin.x, shown.origin.y);
+        if (FAILED(primary->lpVtbl->Blt(primary, &bars[i], NULL, NULL, DDBLT_COLORFILL | DDBLT_WAIT, &fx)))
+            ok = 0;
+    }
+    return ok;
+}
+
+/* Returns 1 when the bars around the picture should be cleared after this Redraw. */
+static int update_presentation(unsigned char *dd)
 {
     unsigned char *app = game_app();
-    if (!app || field(dd, DD_BUFFER_W) != BUFFER_W || field(dd, DD_BUFFER_H) != BUFFER_H) return;
+    if (!app || field(dd, DD_BUFFER_W) != BUFFER_W || field(dd, DD_BUFFER_H) != BUFFER_H) return 0;
     unsigned char *wm = *(unsigned char **)(app + APP_WIDGET_MANAGER);
 
     int win_w, win_h;
+    HWND hwnd = NULL;
     if (dd[DD_WINDOWED]) {
         RECT rc;
-        HWND hwnd = *(HWND *)(dd + DD_HWND);
-        if (!hwnd || !GetClientRect(hwnd, &rc)) return;
+        hwnd = *(HWND *)(dd + DD_HWND);
+        if (!hwnd || !GetClientRect(hwnd, &rc)) return 0;
         win_w = rc.right;
         win_h = rc.bottom;
     } else {
         win_w = field(dd, DD_DISPLAY_W);
         win_h = field(dd, DD_DISPLAY_H);
     }
-    if (win_w <= 0 || win_h <= 0) return;   /* minimised */
+    if (win_w <= 0 || win_h <= 0) return 0;   /* minimised */
 
     int in_menu = wm && field(wm, WM_MOUSE_DEST) != 0;
     int crop = in_menu && menus_full_width ? MENU_CROP : 0;
     int src_w = BUFFER_W - 2 * crop;
-    struct rect r = presentation_rect(win_w, win_h, src_w, crop);
+    struct rect r = presentation_rect(win_w, win_h);
 
     /* DirectDraw gets the visible part only (a destination outside the surface fails);
      * the patched Redraw reads the matching source columns from g_source_x/w. */
@@ -320,12 +395,20 @@ static void update_presentation(unsigned char *dd)
     }
     g_client_w = win_w;
     g_client_h = win_h;
+    return hwnd && bars_need_clearing(hwnd, win_w, win_h, &r);
 }
 
 static char THISCALL redraw_hook(void *dd, void *clip)
 {
-    update_presentation(dd);
-    return original_redraw(dd, clip);
+    int clear = update_presentation(dd);
+    char drawn = original_redraw(dd, clip);
+    if (clear && drawn) {
+        CRITICAL_SECTION *lock = (CRITICAL_SECTION *)((unsigned char *)dd + DD_CRIT_SECT);
+        EnterCriticalSection(lock);
+        if (clear_bars(dd)) clear_frames--;
+        LeaveCriticalSection(lock);
+    }
+    return drawn;
 }
 
 /* ------------------------------------------------------------- Options row */
@@ -340,16 +423,23 @@ static void make_string(struct msvc_string *s, const char *text)
     s->capacity = sizeof s->buf - 1;
 }
 
+static int text_width(void *font, const char *text)
+{
+    struct msvc_string s;
+    make_string(&s, text);
+    return ((string_width_fn)(*(void ***)font)[FONT_VT_STRING_WIDTH])(font, &s);
+}
+
 /* align: 1 = text ends at x, 0 = text starts at x */
 static void draw_text(void *g, const char *text, int x, int y, int align, const struct color *c)
 {
     void *font = *(void **)FONT_OPTIONS_LABEL;
     if (!font) return;
-    void **vt = *(void ***)font;
     struct msvc_string s;
     make_string(&s, text);
-    if (align) x -= ((string_width_fn)vt[FONT_VT_STRING_WIDTH])(font, &s);
-    ((draw_string_fn)vt[FONT_VT_DRAW_STRING])(font, g, x, y, &s, c, (unsigned char *)g + GRAPHICS_CLIP_RECT);
+    if (align) x -= text_width(font, text);
+    ((draw_string_fn)(*(void ***)font)[FONT_VT_DRAW_STRING])(font, g, x, y, &s, c,
+                                                            (unsigned char *)g + GRAPHICS_CLIP_RECT);
 }
 
 static void THISCALL options_draw(void *self, void *g)
@@ -360,8 +450,18 @@ static void THISCALL options_draw(void *self, void *g)
      * left click = next size, right click = previous). The value is about 146 px wide,
      * so it starts a little left of the slider column to stay inside the panel. */
     static const struct color label = {107, 109, 145, 255}, value = {32, 214, 32, 255};
-    draw_text(g, "Window Size", 190, options_row_top + 23, 1, &label);
-    draw_text(g, presets[size_index].name, 204, options_row_top + 23, 0, &value);
+    draw_text(g, ROW_LABEL, ROW_LABEL_RIGHT, options_row_top + ROW_BASELINE, 1, &label);
+    draw_text(g, presets[size_index].name, ROW_VALUE_LEFT, options_row_top + ROW_BASELINE, 0, &value);
+}
+
+/* The row's hit area: from the start of the label to the end of the value, plus a margin. */
+static int in_options_row(int x, int y)
+{
+    void *font = *(void **)FONT_OPTIONS_LABEL;
+    if (options_row_top < 0 || !font || y < options_row_top || y >= options_row_top + ROW_HEIGHT)
+        return 0;
+    return x >= ROW_LABEL_RIGHT - text_width(font, ROW_LABEL) - 6 &&
+           x < ROW_VALUE_LEFT + text_width(font, presets[size_index].name) + 6;
 }
 
 static void shift_widget(unsigned char *dialog, unsigned slot, int dy)
@@ -385,14 +485,19 @@ static void THISCALL options_resize(void *self, int x, int y, int w, int h)
     shift_widget(dialog, DLG_RESTART_BUTTON, 19);
     shift_widget(dialog, DLG_MAINMENU_BUTTON, 17);
     unsigned char *box = *(unsigned char **)(dialog + DLG_FULLSCREEN_BOX);
-    options_row_top = box ? *(int *)(box + WIDGET_Y) + 31 : -1;
+    options_row_top = -1;
+    if (!box) return;
+    options_row_top = *(int *)(box + WIDGET_Y) + ROW_OFFSET;
+    /* The checkbox image (45 px) reaches into the row, and child widgets get the mouse
+     * before the dialog. Trim the overlap from the checkbox's hit area only; it draws as before. */
+    int overlap = *(int *)(box + WIDGET_H) - ROW_OFFSET;
+    if (overlap > 0) *(int *)(box + WIDGET_INSET_BOTTOM) = overlap;
 }
 
 static void THISCALL options_mouse_down(void *self, int x, int y, int clicks)
 {
     /* clicks: 1/2 left button (single/double), negative right button, 3 middle */
-    if (options_row_top >= 0 && clicks != 3 && x >= 60 && x < 340 &&
-        y >= options_row_top && y < options_row_top + 28) {
+    if (clicks != 3 && in_options_row(x, y)) {
         size_index = (size_index + (clicks < 0 ? PRESET_COUNT - 1 : 1)) % PRESET_COUNT;
         save_settings();
         resize_window_now();
@@ -432,16 +537,6 @@ static int same(const unsigned char *a, const unsigned char *b, unsigned n)
     return 1;
 }
 
-static int write_bytes(unsigned va, const void *src, unsigned len)
-{
-    DWORD old;
-    void *dst = (void *)(ULONG_PTR)va;
-    if (!VirtualProtect(dst, len, PAGE_EXECUTE_READWRITE, &old)) return 0;
-    memcpy(dst, src, len);
-    VirtualProtect(dst, len, old, &old);
-    return 1;
-}
-
 const char *display_init(HMODULE self)
 {
     load_settings(self);
@@ -470,6 +565,10 @@ const char *display_init(HMODULE self)
         /* NewOptionsDialog::Draw: 3D Acceleration and Full Screen label baselines */
         {0x4630c4u, 5, {0x05, 0xc5, 0x00, 0x00, 0x00}, {0x05, 0xc1, 0x00, 0x00, 0x00}},
         {0x4631b5u, 6, {0x81, 0xc6, 0xe5, 0x00, 0x00, 0x00}, {0x81, 0xc6, 0xde, 0x00, 0x00, 0x00}},
+        /* MakeWindow, full screen: both popups drop WS_EX_TOPMOST (push 8 -> push 0), so
+         * Alt+Tab can bring other windows in front */
+        {0x5db60cu, 2, {0x6a, 0x08}, {0x6a, 0x00}},
+        {0x5db666u, 2, {0x6a, 0x08}, {0x6a, 0x00}},
     };
     encode(&code[0], 0xe8, -1, rel32(code[0].va, 5, ws_window_size_thunk));   /* call thunk */
     encode(&code[1], 0xa1, -1, (unsigned)(ULONG_PTR)&g_window_h);             /* mov eax,[h] */
@@ -495,25 +594,34 @@ const char *display_init(HMODULE self)
     for (int i = 0; i < 3; i++)
         if (vtable[vt_old[i].slot] != vt_old[i].old) return "Options dialog vtable mismatch";
 
-    /* Text and .rdata are in one image that was just verified, so these writes only fail
-     * if VirtualProtect does; check the protection first so that cannot leave a half state. */
-    DWORD old;
-    unsigned lo = 0x4630c4u, hi = 0x5dc753u;
-    if (!VirtualProtect((void *)(ULONG_PTR)lo, hi - lo, PAGE_EXECUTE_READWRITE, &old))
-        return "VirtualProtect failed (display not applied)";
-    VirtualProtect((void *)(ULONG_PTR)lo, hi - lo, old, &old);
-    if (!VirtualProtect(vtable, (VT_MOUSE_DOWN + 1) * 4, PAGE_READWRITE, &old))
-        return "VirtualProtect failed on vtable (display not applied)";
-    VirtualProtect(vtable, (VT_MOUSE_DOWN + 1) * 4, old, &old);
+    /* Make the code span and the vtable entries writable before writing anything, so a
+     * failed protection change leaves the game untouched rather than half patched. */
+    unsigned lo = code[0].va, hi = lo;
+    for (int i = 0; i < code_count; i++) {
+        if (code[i].va < lo) lo = code[i].va;
+        if (code[i].va + code[i].len > hi) hi = code[i].va + code[i].len;
+    }
+    void *code_span = (void *)(ULONG_PTR)lo, *vt_span = &vtable[VT_DRAW];
+    SIZE_T code_len = hi - lo, vt_len = (VT_MOUSE_DOWN + 1 - VT_DRAW) * sizeof *vtable;
+    DWORD code_protect, vt_protect, unused;
+    if (!VirtualProtect(code_span, code_len, PAGE_EXECUTE_READWRITE, &code_protect))
+        return "VirtualProtect failed on code";
+    if (!VirtualProtect(vt_span, vt_len, PAGE_READWRITE, &vt_protect)) {
+        VirtualProtect(code_span, code_len, code_protect, &unused);
+        return "VirtualProtect failed on the Options dialog vtable";
+    }
 
     original_options_draw = (draw_fn)(ULONG_PTR)vtable[VT_DRAW];
     original_options_resize = (resize_fn)(ULONG_PTR)vtable[VT_RESIZE];
     original_options_mouse_down = (mouse_down_fn)(ULONG_PTR)vtable[VT_MOUSE_DOWN];
-    unsigned hooks[3] = {(unsigned)(ULONG_PTR)options_draw, (unsigned)(ULONG_PTR)options_resize,
-                         (unsigned)(ULONG_PTR)options_mouse_down};
-    for (int i = 0; i < 3; i++) write_bytes((unsigned)(ULONG_PTR)&vtable[vt_old[i].slot], &hooks[i], 4);
-    for (int i = 0; i < code_count; i++) write_bytes(code[i].va, code[i].new_, code[i].len);
-    FlushInstructionCache(GetCurrentProcess(), (void *)(ULONG_PTR)lo, hi - lo);
+    vtable[VT_DRAW] = (unsigned)(ULONG_PTR)options_draw;
+    vtable[VT_RESIZE] = (unsigned)(ULONG_PTR)options_resize;
+    vtable[VT_MOUSE_DOWN] = (unsigned)(ULONG_PTR)options_mouse_down;
+    for (int i = 0; i < code_count; i++) memcpy((void *)(ULONG_PTR)code[i].va, code[i].new_, code[i].len);
+
+    VirtualProtect(vt_span, vt_len, vt_protect, &unused);
+    VirtualProtect(code_span, code_len, code_protect, &unused);
+    FlushInstructionCache(GetCurrentProcess(), code_span, code_len);
 
     ws_compute_window_size();
     return NULL;
